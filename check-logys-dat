@@ -199,7 +199,7 @@ def main():
 
             exit_plugin(
                 OK,
-                "Aucun fichier - début du compteur d'absence",
+                "Aucun fichier",
                 "files=0 absence_min=0"
             )
 
