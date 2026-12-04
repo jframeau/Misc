@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+
+import argparse
+import ftplib
+import json
+import os
+import sys
+import tempfile
+
+from datetime import datetime
+
+
+OK = 0
+WARNING = 1
+CRITICAL = 2
+UNKNOWN = 3
+
+
+def exit_plugin(code, message, perfdata=""):
+    statuses = ["OK", "WARNING", "CRITICAL", "UNKNOWN"]
+    print(f"{statuses[code]} - {message} | {perfdata}")
+    sys.exit(code)
+
+
+def parse_periods(periods):
+    result = []
+
+    for period in periods:
+        try:
+            start, end = period.split("-")
+            start = datetime.strptime(start, "%H:%M").time()
+            end = datetime.strptime(end, "%H:%M").time()
+            result.append((start, end))
+        except ValueError:
+            raise ValueError(f"Période invalide : {period}")
+
+    return result
+
+
+def is_in_period(periods):
+    now = datetime.now().time()
+
+    for start, end in periods:
+        if start <= end:
+            if start <= now <= end:
+                return True
+        else:
+            if now >= start or now <= end:
+                return True
+
+    return False
+
+
+def get_files(ftp, extension):
+    files = []
+
+    try:
+        for name, facts in ftp.mlsd():
+            if facts.get("type") == "file":
+                if name.lower().endswith(extension.lower()):
+                    files.append(name)
+
+        return files
+
+    except ftplib.error_perm:
+        # Fallback pour les serveurs sans support MLSD
+        pass
+
+    for name in ftp.nlst():
+        filename = name.rstrip("/").split("/")[-1]
+
+        if filename.lower().endswith(extension.lower()):
+            files.append(filename)
+
+    return files
+
+
+def load_cache(cache_file):
+    if not os.path.exists(cache_file):
+        return {
+            "active": False,
+            "absence_since": None
+        }
+
+    with open(cache_file, "r") as f:
+        return json.load(f)
+
+
+def save_cache(cache_file, data):
+    directory = os.path.dirname(os.path.abspath(cache_file))
+
+    fd, tmp_file = tempfile.mkstemp(dir=directory)
+
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(data, f)
+            f.flush()
+            os.fsync(f.fileno())
+
+        os.replace(tmp_file, cache_file)
+
+    finally:
+        if os.path.exists(tmp_file):
+            os.unlink(tmp_file)
+
+
+def main():
+
+    parser = argparse.ArgumentParser(
+        description="Centreon FTP - Surveillance dossier Descente"
+    )
+
+    parser.add_argument("-H", "--host", required=True)
+    parser.add_argument("-u", "--username", required=True)
+    parser.add_argument("-p", "--password", required=True)
+    parser.add_argument("-e", "--extension", default=".dat")
+    parser.add_argument(
+        "-P", "--period",
+        action="append",
+        default=None
+    )
+    parser.add_argument("-d", "--directory", default="Descente")
+    parser.add_argument("--port", type=int, default=21)
+    parser.add_argument("-t", "--timeout", type=int, default=15)
+    parser.add_argument(
+        "-c", "--critical",
+        type=int,
+        default=30,
+        help="Durée maximale d'absence en minutes"
+    )
+    parser.add_argument(
+        "--cache",
+        default="/var/tmp/check_ftp_descente.json"
+    )
+
+    args = parser.parse_args()
+
+    ftp = None
+
+    try:
+        if args.critical <= 0:
+            raise ValueError("Le seuil critical doit être positif")
+
+        periods = parse_periods(
+            args.period if args.period else ["08:00-17:00"]
+        )
+
+        # Connexion FTP
+        ftp = ftplib.FTP()
+        ftp.connect(args.host, args.port, timeout=args.timeout)
+        ftp.login(args.username, args.password)
+        ftp.cwd(args.directory)
+
+        files = get_files(ftp, args.extension)
+        count = len(files)
+
+        ftp.quit()
+        ftp = None
+
+        # En dehors des périodes : comptage uniquement
+        if not is_in_period(periods):
+            exit_plugin(
+                OK,
+                f"Hors période - {count} fichier(s) {args.extension}",
+                f"files={count}"
+            )
+
+        # Chargement du cache
+        cache = load_cache(args.cache)
+
+        now = datetime.now()
+
+        # Au moins un fichier présent : remise à zéro
+        if count > 0:
+
+            cache = {
+                "active": True,
+                "absence_since": None
+            }
+
+            save_cache(args.cache, cache)
+
+            exit_plugin(
+                OK,
+                f"{count} fichier(s) {args.extension} présent(s)",
+                f"files={count} absence_min=0"
+            )
+
+        # Aucun fichier présent
+        # Début d'une nouvelle période d'absence
+        if not cache.get("active") or not cache.get("absence_since"):
+
+            cache = {
+                "active": True,
+                "absence_since": now.isoformat()
+            }
+
+            save_cache(args.cache, cache)
+
+            exit_plugin(
+                OK,
+                "Aucun fichier - début du compteur d'absence",
+                "files=0 absence_min=0"
+            )
+
+        # Calcul du temps écoulé depuis la dernière présence
+        absence_since = datetime.fromisoformat(
+            cache["absence_since"]
+        )
+
+        absence_minutes = (
+            now - absence_since
+        ).total_seconds() / 60
+
+        if absence_minutes < 0:
+            raise ValueError("Horloge système incohérente")
+
+        if absence_minutes >= args.critical:
+
+            exit_plugin(
+                CRITICAL,
+                f"Aucun fichier {args.extension} depuis "
+                f"{absence_minutes:.1f} min "
+                f"(seuil {args.critical} min)",
+                f"files=0 absence_min={absence_minutes:.1f}"
+            )
+
+        exit_plugin(
+            OK,
+            f"Aucun fichier {args.extension} depuis "
+            f"{absence_minutes:.1f} min "
+            f"(seuil {args.critical} min)",
+            f"files=0 absence_min={absence_minutes:.1f}"
+        )
+
+    except Exception as e:
+        exit_plugin(UNKNOWN, f"Erreur : {e}")
+
+    finally:
+        if ftp is not None:
+            try:
+                ftp.quit()
+            except Exception:
+                ftp.close()
+
+
+if __name__ == "__main__":
+    main()
+
