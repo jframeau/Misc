@@ -174,17 +174,16 @@ def main(argv=None):
     })
 
     elapsed_min = (now - first_seen) / 60.0
-    listing = ", ".join(files[:10]) + (" ..." if len(files) > 10 else "")
 
     if elapsed_min > args.delay:
         print("CRITICAL - %d fichier(s) dans '%s' depuis %.1f min "
-              "(seuil: %d min) : %s |count=%d"
-              % (count, args.folder, elapsed_min, args.delay, listing, count))
+              "(seuil: %d min) |count=%d"
+              % (count, args.folder, elapsed_min, args.delay, count))
         return EXIT_CRITICAL
 
     print("WARNING - %d fichier(s) dans '%s' depuis %.1f min "
-          "(seuil: %d min) : %s |count=%d"
-          % (count, args.folder, elapsed_min, args.delay, listing, count))
+          "(seuil: %d min) |count=%d"
+          % (count, args.folder, elapsed_min, args.delay, count))
     return EXIT_WARNING
 
 
