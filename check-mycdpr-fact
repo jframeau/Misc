@@ -49,8 +49,9 @@ def list_folder(ftp, folder):
     ftp.cwd(folder)
 
     files = []
+    lines = []
     try:
-        lines = ftp.retrlines("LIST")
+        lines = ftp.retrlines("LIST", lines.append)
     except ftplib.all_errors:
         lines = []
 
@@ -60,18 +61,7 @@ def list_folder(ftp, folder):
         if len(parts) == 9 and parts[0].startswith("-"):
             files.append(parts[8])
 
-    if not files:  # repli : nlst() + test SIZE (None/erreur = dossier)
-        for name in ftp.nlst():
-            base = os.path.basename(name)
-            if base in (".", ".."):
-                continue
-            try:
-                if ftp.size(base) is not None:
-                    files.append(base)
-            except (ftplib.all_errors, OSError):
-                continue
     return files
-
 
 def parse_args(argv=None):
     p = argparse.ArgumentParser(
