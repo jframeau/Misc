@@ -208,7 +208,7 @@ def main():
             cache["absence_since"]
         )
 
-        absence_minutes = int( now - absence_since).total_seconds() / 60)
+        absence_minutes = int((now - absence_since).total_seconds() / 60)
 
         if absence_minutes < 0:
             raise ValueError("Horloge système incohérente")
