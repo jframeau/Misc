@@ -1,0 +1,191 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+import argparse
+import ftplib
+import json
+import os
+import re
+import sys
+import time
+
+EXIT_OK, EXIT_WARNING, EXIT_CRITICAL, EXIT_UNKNOWN = 0, 1, 2, 3
+
+
+def read_cache(path):
+    """Renvoie le dictionnaire du cache JSON, ou None s'il est absent/illisible."""
+    try:
+        with open(path, "r") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or "first_seen" not in data:
+        return None
+    try:
+        data["first_seen"] = float(data["first_seen"])
+    except (TypeError, ValueError):
+        return None
+    return data
+
+
+def write_cache(path, data):
+    """Écrit le cache JSON. Un échec d'écriture n'est pas bloquant."""
+    try:
+        with open(path, "w") as fh:
+            json.dump(data, fh)
+    except OSError as exc:
+        print("NOTE: cache '%s' non écrit (%s)" % (path, exc), file=sys.stderr)
+
+
+def clear_cache(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def list_folder(ftp, folder):
+    """Noms des fichiers (non dossiers) du dossier, LIST puis nlst() en repli."""
+    ftp.cwd(folder)
+
+    files = []
+    try:
+        lines = ftp.retrlines("LIST")
+    except ftplib.all_errors:
+        lines = []
+
+    # Format UNIX : -rw-r--r-- 1 user group 1234 May 20 10:00 nom.pdf
+    for line in lines:
+        parts = line.split(None, 8)
+        if len(parts) == 9 and parts[0].startswith("-"):
+            files.append(parts[8])
+
+    if not files:  # repli : nlst() + test SIZE (None/erreur = dossier)
+        for name in ftp.nlst():
+            base = os.path.basename(name)
+            if base in (".", ".."):
+                continue
+            try:
+                if ftp.size(base) is not None:
+                    files.append(base)
+            except (ftplib.all_errors, OSError):
+                continue
+    return files
+
+
+def parse_args(argv=None):
+    p = argparse.ArgumentParser(
+        description="Sonde Centreon : comptage des fichiers d'un dossier FTP "
+                    "(OK si vide, WARNING/CRITICAL selon le délai d'accumulation).")
+    p.add_argument("--host", required=True, help="adresse du serveur FTP")
+    p.add_argument("--port", type=int, default=21, help="port FTP (défaut: 21)")
+    p.add_argument("--username", required=True, help="identifiant FTP")
+    p.add_argument("--password", required=True, help="mot de passe FTP")
+    p.add_argument("--folder", default="FacturesPDF",
+                   help="dossier à surveiller (défaut: FacturesPDF)")
+    p.add_argument("--exclude",
+                   help="expression régulière : fichiers exclus du comptage")
+    p.add_argument("--threshold", type=int, default=1,
+                   help="comptage strictement supérieur pour déclencher l'alerte "
+                        "(défaut: 1, i.e. 'comptage > 1')")
+    p.add_argument("--delay", type=int, default=15, metavar="MIN",
+                   help="délai en minutes au-delà duquel CRITICAL (défaut: 15)")
+    p.add_argument("--timeout", type=int, default=10, metavar="SEC",
+                   help="timeout de connexion FTP en secondes (défaut: 10)")
+    p.add_argument("--cache",
+                   help="fichier de cache (défaut: /tmp/check_ftp_factures_<host>_<port>.json)")
+    p.add_argument("--active", action="store_true",
+                   help="mode FTP actif au lieu du mode passif (défaut)")
+    return p.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_args(argv)
+
+    if args.delay < 0 or args.threshold < 0:
+        print("UNKNOWN - --delay et --threshold doivent être >= 0")
+        return EXIT_UNKNOWN
+
+    exclude_re = None
+    if args.exclude:
+        try:
+            exclude_re = re.compile(args.exclude)
+        except re.error as exc:
+            print("UNKNOWN - expression régulière --exclude invalide: %s" % exc)
+            return EXIT_UNKNOWN
+
+    cache_file = args.cache or os.path.join(
+        "/tmp", "check_ftp_factures_%s_%d.json" % (args.host, args.port))
+
+    # ------------------------------------------------------------------ FTP
+    try:
+        ftp = ftplib.FTP()
+        ftp.set_pasv(not args.active)
+        ftp.connect(args.host, args.port, timeout=args.timeout)
+        ftp.login(args.username, args.password)
+    except ftplib.error_perm as exc:
+        print("CRITICAL - échec d'authentification FTP sur %s:%s (%s)"
+              % (args.host, args.port, exc))
+        return EXIT_CRITICAL
+    except (ftplib.all_errors, OSError) as exc:
+        print("CRITICAL - connexion FTP impossible vers %s:%s (%s)"
+              % (args.host, args.port, exc))
+        return EXIT_CRITICAL
+
+    try:
+        files = list_folder(ftp, args.folder)
+    except ftplib.error_perm as exc:
+        print("CRITICAL - dossier '%s' introuvable ou inaccessible sur %s (%s)"
+              % (args.folder, args.host, exc))
+        return EXIT_CRITICAL
+    except (ftplib.all_errors, OSError) as exc:
+        print("CRITICAL - erreur FTP sur %s:%s (%s)" % (args.host, args.port, exc))
+        return EXIT_CRITICAL
+    finally:
+        try:
+            ftp.quit()
+        except Exception:
+            try:
+                ftp.close()
+            except Exception:
+                pass
+
+    # ------------------------------------------------------------- comptage
+    if exclude_re is not None:
+        files = [f for f in files if exclude_re.search(f) is None]
+    count = len(files)
+
+    if count <= args.threshold:
+        clear_cache(cache_file)
+        print("OK - %d fichier(s) dans '%s' sur %s |count=%d"
+              % (count, args.folder, args.host, count))
+        return EXIT_OK
+
+    # comptage > seuil : date de première détection + délai
+    cache = read_cache(cache_file)
+    now = time.time()
+    first_seen = now if cache is None else cache["first_seen"]
+    write_cache(cache_file, {
+        "host": args.host,
+        "folder": args.folder,
+        "first_seen": first_seen,
+        "count": count,
+        "last_check": now,
+    })
+
+    elapsed_min = int((now - first_seen) / 60.0)
+
+    if elapsed_min > args.delay:
+        print("CRITICAL - %d fichier(s) dans '%s' depuis %d min "
+              "(seuil: %d min) |count=%d"
+              % (count, args.folder, elapsed_min, args.delay, count))
+        return EXIT_CRITICAL
+
+    print("WARNING - %d fichier(s) dans '%s' depuis %d min "
+          "(seuil: %d min) |count=%d"
+          % (count, args.folder, elapsed_min, args.delay, count))
+    return EXIT_WARNING
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -208,9 +208,7 @@ def main():
             cache["absence_since"]
         )
 
-        absence_minutes = (
-            now - absence_since
-        ).total_seconds() / 60
+        absence_minutes = int( now - absence_since).total_seconds() / 60)
 
         if absence_minutes < 0:
             raise ValueError("Horloge système incohérente")
@@ -222,7 +220,7 @@ def main():
                 f"Aucun fichier {args.extension} depuis "
                 f"{absence_minutes:.1f} min "
                 f"(seuil {args.critical} min)",
-                f"files=0 absence_min={absence_minutes:.1f}"
+                f"files=0 absence_min={absence_minutes}"
             )
 
         exit_plugin(
@@ -230,7 +228,7 @@ def main():
             f"Aucun fichier {args.extension} depuis "
             f"{absence_minutes:.1f} min "
             f"(seuil {args.critical} min)",
-            f"files=0 absence_min={absence_minutes:.1f}"
+            f"files=0 absence_min={absence_minutes}"
         )
 
     except Exception as e:
