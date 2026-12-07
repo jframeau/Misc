@@ -218,7 +218,7 @@ def main():
             exit_plugin(
                 CRITICAL,
                 f"Aucun fichier {args.extension} depuis "
-                f"{absence_minutes:.1f} min "
+                f"{absence_minutes} min "
                 f"(seuil {args.critical} min)",
                 f"files=0 absence_min={absence_minutes}"
             )
@@ -226,7 +226,7 @@ def main():
         exit_plugin(
             OK,
             f"Aucun fichier {args.extension} depuis "
-            f"{absence_minutes:.1f} min "
+            f"{absence_minutes} min "
             f"(seuil {args.critical} min)",
             f"files=0 absence_min={absence_minutes}"
         )
